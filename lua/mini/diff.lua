@@ -162,6 +162,16 @@
 ---   and buffer lines. The rest of lines have `MiniDiffOverContext`
 ---   and `MiniDiffOverContextBuf` highlighting.
 ---
+---   With `view.overlay_style` set to "hunk", reference lines are instead shown
+---   as a single block above the buffer part. Contiguous (back-to-back) hunks
+---   are grouped into one block (as in `git diff`), which is usually easier to
+---   follow for changes spanning several lines. Hunks separated by at most two
+---   blank lines are also grouped. Unchanged lines inside a block are shown in
+---   both parts with `MiniDiffOverContext` and `MiniDiffOverContextBuf`.
+---   Buffer/reference lines are paired one-to-one for word diff; unpaired
+---   reference lines are highlighted with `MiniDiffOverDelete` and unpaired
+---   buffer lines with `MiniDiffOverAdd`.
+---
 ---   Change with unequal number of buffer/reference lines is shown with reference
 ---   part as virtual lines highlighted with `MiniDiffOverChange` group.
 ---   Corresponding buffer lines are treated as context for the change and are
@@ -293,6 +303,12 @@ end
 --- corresponding ("add", "change", "delete") hunks.
 --- Default: all hunks use "▒" character resulting in a contiguous colored lines.
 ---
+--- `view.overlay_style` is a string defining how "change" hunks are shown in
+--- overlay. Can be one of "line" (each reference line is shown directly above
+--- its buffer counterpart) or "hunk" (reference parts of all contiguous hunks
+--- are shown as a single block above their buffer parts, as in `git diff`).
+--- Default: "line".
+---
 --- `view.priority` is a number with priority used for visualization and
 --- overlay |extmarks|.
 --- Default: 199 which is one less than `user` in |vim.hl.priorities| (on Neovim<0.11
@@ -407,6 +423,11 @@ MiniDiff.config = {
 
     -- Signs used for hunks with 'sign' view
     signs = { add = '▒', change = '▒', delete = '▒' },
+
+    -- How "change" hunks are shown in overlay. Possible values are 'line'
+    -- (reference line above its buffer counterpart) and 'hunk' (whole
+    -- reference part above whole buffer part, as in `git diff`).
+    overlay_style = 'line',
 
     -- Priority of used visualization extmarks
     priority = 199,
@@ -950,6 +971,9 @@ H.style_extmark_data = {
 -- Suffix for overlay virtual lines to be highlighted as full line
 H.overlay_suffix = string.rep(' ', vim.o.columns)
 
+-- Bounded to not have a big virtual block push buffer text out of the window
+H.overlay_max_blank_gap = 2
+
 -- Flag for whether to handle virtual lines overflow
 H.extmark_virt_lines_overflow = vim.fn.has('nvim-0.11') == 1 and 'scroll' or nil
 
@@ -993,6 +1017,10 @@ H.setup_config = function(config)
   H.check_type('view.signs.add', config.view.signs.add, 'string')
   H.check_type('view.signs.change', config.view.signs.change, 'string')
   H.check_type('view.signs.delete', config.view.signs.delete, 'string')
+  H.check_type('view.overlay_style', config.view.overlay_style, 'string')
+  if not (config.view.overlay_style == 'line' or config.view.overlay_style == 'hunk') then
+    H.error('`view.overlay_style` should be one of "line", "hunk".')
+  end
   H.check_type('view.priority', config.view.priority, 'number')
 
   H.check_type('source', config.source, 'table', true)
@@ -1342,7 +1370,8 @@ H.update_hunk_data = function(diff, buf_cache, buf_lines)
   local do_overlay = buf_cache.overlay
   local ref_lines = do_overlay and vim.split(buf_cache.ref_text, '\n') or nil
 
-  local extmark_opts, priority = buf_cache.extmark_opts, buf_cache.config.view.priority
+  local view = buf_cache.config.view
+  local extmark_opts = buf_cache.extmark_opts
   local hunks, viz_lines, overlay_lines = {}, {}, {}
   local n_add, n_change, n_delete = 0, 0, 0
   local n_ranges, last_range_to = 0, -math.huge
@@ -1361,8 +1390,7 @@ H.update_hunk_data = function(diff, buf_cache, buf_lines)
 
     -- Number of contiguous ranges.
     -- NOTE: this relies on `vim.diff()` output being sorted by `buf_start`.
-    local range_from = math.max(d[3], 1)
-    local range_to = range_from + math.max(n_buf, 1) - 1
+    local range_from, range_to = H.get_hunk_buf_range(hunk)
     n_ranges = n_ranges + ((range_from <= last_range_to + 1) and 0 or 1)
     last_range_to = math.max(last_range_to, range_to)
 
@@ -1372,13 +1400,9 @@ H.update_hunk_data = function(diff, buf_cache, buf_lines)
       -- Prefer showing "change" hunk over other types
       if viz_lines[l_num] == nil or hunk_type == 'change' then viz_lines[l_num] = viz_ext_opts end
     end
-
-    if do_overlay then
-      if hunk_type == 'add' then H.append_overlay_add(overlay_lines, hunk, priority) end
-      if hunk_type == 'change' then H.append_overlay_change(overlay_lines, hunk, ref_lines, buf_lines, priority) end
-      if hunk_type == 'delete' then H.append_overlay_delete(overlay_lines, hunk, ref_lines, priority) end
-    end
   end
+
+  if do_overlay then H.append_overlay_hunks(overlay_lines, hunks, ref_lines, buf_lines, view) end
 
   buf_cache.hunks, buf_cache.viz_lines, buf_cache.overlay_lines = hunks, viz_lines, overlay_lines
   buf_cache.summary = { add = n_add, change = n_change, delete = n_delete, n_ranges = n_ranges }
@@ -1401,6 +1425,119 @@ H.append_overlay_add = function(overlay_lines, hunk, priority)
   -- Append one by one to have them reveal granularly when scrolling up
   for lnum = hunk.buf_start, hunk.buf_start + hunk.buf_count - 1 do
     H.append_overlay(overlay_lines, lnum, { type = 'add', priority = priority })
+  end
+end
+
+H.append_overlay_hunks = function(overlay_lines, hunks, ref_lines, buf_lines, view)
+  local priority = view.priority
+  if view.overlay_style ~= 'hunk' then
+    for _, hunk in ipairs(hunks) do
+      H.append_overlay_hunk(overlay_lines, hunk, ref_lines, buf_lines, priority)
+    end
+    return
+  end
+
+  for _, group in ipairs(H.group_hunks(hunks, buf_lines)) do
+    local has_change = false
+    for _, hunk in ipairs(group) do
+      has_change = has_change or hunk.type == 'change'
+    end
+
+    -- Groups without "change" hunks already look grouped with per-hunk draw
+    if has_change then
+      H.append_overlay_group(overlay_lines, group, ref_lines, buf_lines, priority)
+    else
+      for _, hunk in ipairs(group) do
+        H.append_overlay_hunk(overlay_lines, hunk, ref_lines, buf_lines, priority)
+      end
+    end
+  end
+end
+
+H.append_overlay_hunk = function(overlay_lines, hunk, ref_lines, buf_lines, priority)
+  if hunk.type == 'add' then return H.append_overlay_add(overlay_lines, hunk, priority) end
+  if hunk.type == 'change' then return H.append_overlay_change(overlay_lines, hunk, ref_lines, buf_lines, priority) end
+  if hunk.type == 'delete' then return H.append_overlay_delete(overlay_lines, hunk, ref_lines, priority) end
+end
+
+-- Unchanged buffer lines swallowed by a group (the line preceding a "delete"
+-- hunk, blank lines bridging changed paragraphs) get a synthetic "context"
+-- entry, as otherwise they would silently break the correspondence between
+-- reference and buffer parts of the block.
+-- NOTE: this relies on `vim.diff()` output being sorted by `buf_start`.
+H.group_hunks = function(hunks, buf_lines)
+  local res, last_to = {}, -math.huge
+  for _, hunk in ipairs(hunks) do
+    local from, to = H.get_hunk_buf_range(hunk)
+    -- Reference lines of "delete" hunk belong *after* its `buf_start` line
+    local content_from = hunk.buf_count == 0 and hunk.buf_start + 1 or hunk.buf_start
+    local gap_from, gap_to = last_to + 1, content_from - 1
+    local n_gap = gap_to - gap_from + 1
+
+    local is_contiguous = from <= last_to + 1
+    local is_bridged = not is_contiguous
+      and n_gap <= H.overlay_max_blank_gap
+      and H.is_blank_gap(buf_lines, gap_from, gap_to)
+
+    if #res == 0 or not (is_contiguous or is_bridged) then
+      table.insert(res, {})
+    elseif n_gap > 0 then
+      table.insert(res[#res], { type = 'context', buf_start = gap_from, buf_count = n_gap })
+    end
+    table.insert(res[#res], hunk)
+    last_to = math.max(last_to, to)
+  end
+  return res
+end
+
+H.is_blank_gap = function(buf_lines, from, to)
+  for l = from, to do
+    local line = buf_lines[l]
+    if line == nil or line:find('^%s*$') == nil then return false end
+  end
+  return true
+end
+
+H.append_overlay_group = function(overlay_lines, group, ref_lines, buf_lines, priority)
+  -- Paired buffer/reference lines share a single data table, so that word diff
+  -- is computed once and reused for both parts of the block
+  local ref_items, paired_data = {}, {}
+  for _, hunk in ipairs(group) do
+    if hunk.type == 'context' then
+      -- Context lines are same in reference and buffer
+      for l = hunk.buf_start, hunk.buf_start + hunk.buf_count - 1 do
+        table.insert(ref_items, { ref_line = buf_lines[l], hl_group = 'MiniDiffOverContext' })
+      end
+    else
+      local n_paired = hunk.type == 'change' and math.min(hunk.ref_count, hunk.buf_count) or 0
+      for i = 0, hunk.ref_count - 1 do
+        local ref_line, buf_n = ref_lines[hunk.ref_start + i], hunk.buf_start + i
+        local item
+        if i < n_paired then
+          item = { type = 'worddiff_buf', ref_line = ref_line, buf_line = buf_lines[buf_n], priority = priority }
+          paired_data[buf_n] = item
+        else
+          item = { ref_line = ref_line, hl_group = 'MiniDiffOverDelete' }
+        end
+        table.insert(ref_items, item)
+      end
+    end
+  end
+
+  -- A leading "delete" hunk has its lines deleted *after* its `buf_start` line,
+  -- so anchor to the next line (which is real as group continues with another)
+  local first = group[1]
+  local anchor = first.buf_start + (first.type == 'delete' and 1 or 0)
+  H.append_overlay(overlay_lines, anchor, { type = 'ref_block', items = ref_items, priority = priority })
+
+  -- Append one by one to have them reveal granularly when scrolling up
+  for _, hunk in ipairs(group) do
+    if hunk.type ~= 'delete' then
+      local unpaired_type = hunk.type == 'context' and 'change' or 'add'
+      for l = hunk.buf_start, hunk.buf_start + hunk.buf_count - 1 do
+        H.append_overlay(overlay_lines, l, paired_data[l] or { type = unpaired_type, priority = priority })
+      end
+    end
   end
 end
 
@@ -1447,6 +1584,9 @@ end
 H.draw_overlay_line = function(buf_id, ns_id, row, data)
   -- "Change worddif" hunk: compute word diff and show it above and over text
   if data.type == 'change_worddiff' then return H.draw_overlay_line_worddiff(buf_id, ns_id, row, data) end
+  -- With "hunk" overlay style reference and buffer parts are drawn separately
+  if data.type == 'ref_block' then return H.draw_overlay_ref_block(buf_id, ns_id, row, data) end
+  if data.type == 'worddiff_buf' then return H.draw_overlay_line_worddiff_buf(buf_id, ns_id, row, data) end
 
   local opts = { priority = data.priority }
 
@@ -1467,6 +1607,38 @@ H.draw_overlay_line_worddiff = function(buf_id, ns_id, row, data)
   local ref_parts, buf_parts = H.compute_worddiff_changed_parts(ref_line, buf_line)
 
   -- Show changes in reference as two-colored virtual line above
+  H.set_worddiff_ref_extmark(buf_id, ns_id, row, { H.compute_worddiff_virt_line(ref_line, ref_parts) }, priority)
+
+  H.highlight_worddiff_buf_line(buf_id, ns_id, row, buf_parts, priority)
+end
+
+H.draw_overlay_ref_block = function(buf_id, ns_id, row, data)
+  local virt_lines = {}
+  for i, item in ipairs(data.items) do
+    if item.buf_line ~= nil then
+      virt_lines[i] = H.compute_worddiff_virt_line(item.ref_line, (H.get_worddiff_parts(item)))
+    else
+      virt_lines[i] = { { item.ref_line, item.hl_group }, { H.overlay_suffix, item.hl_group } }
+    end
+  end
+  H.set_worddiff_ref_extmark(buf_id, ns_id, row, virt_lines, data.priority)
+end
+
+H.draw_overlay_line_worddiff_buf = function(buf_id, ns_id, row, data)
+  local _, buf_parts = H.get_worddiff_parts(data)
+  H.highlight_worddiff_buf_line(buf_id, ns_id, row, buf_parts, data.priority)
+end
+
+-- Reference and buffer lines of a "hunk" style block are drawn by separate
+-- extmarks, so cache word diff on the data table they share
+H.get_worddiff_parts = function(data)
+  if data.ref_parts == nil then
+    data.ref_parts, data.buf_parts = H.compute_worddiff_changed_parts(data.ref_line, data.buf_line)
+  end
+  return data.ref_parts, data.buf_parts
+end
+
+H.compute_worddiff_virt_line = function(ref_line, ref_parts)
   local virt_line, index = {}, 1
   for i = 1, #ref_parts do
     local part = ref_parts[i]
@@ -1476,14 +1648,19 @@ H.draw_overlay_line_worddiff = function(buf_id, ns_id, row, data)
   end
   if index <= ref_line:len() then table.insert(virt_line, { ref_line:sub(index), 'MiniDiffOverContext' }) end
   table.insert(virt_line, { H.overlay_suffix, 'MiniDiffOverContext' })
+  return virt_line
+end
 
+H.set_worddiff_ref_extmark = function(buf_id, ns_id, row, virt_lines, priority)
   --stylua: ignore
-  local ref_opts = {
-    virt_lines = { virt_line }, virt_lines_above = true, virt_lines_overflow = H.extmark_virt_lines_overflow,
+  local opts = {
+    virt_lines = virt_lines, virt_lines_above = true, virt_lines_overflow = H.extmark_virt_lines_overflow,
     priority = priority,
   }
-  H.set_extmark(buf_id, ns_id, row, 0, ref_opts)
+  H.set_extmark(buf_id, ns_id, row, 0, opts)
+end
 
+H.highlight_worddiff_buf_line = function(buf_id, ns_id, row, buf_parts, priority)
   -- Show changes in buffer line as one whole-line highlighting with separate
   -- highlighting for changed regions on top (as priority of context is lower)
   local off = vim.bo[buf_id].bomb and (H.bom_bytes[vim.bo[buf_id].fileencoding] or ''):len() or 0

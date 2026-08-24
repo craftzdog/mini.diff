@@ -165,6 +165,16 @@ It shows more diff details inside text area:
   and buffer lines. The rest of lines have `MiniDiffOverContext`
   and `MiniDiffOverContextBuf` highlighting.
 
+  With `view.overlay_style` set to "hunk", reference lines are instead shown
+  as a single block above the buffer part. Contiguous (back-to-back) hunks
+  are grouped into one block (as in `git diff`), which is usually easier to
+  follow for changes spanning several lines. Hunks separated by at most two
+  blank lines are also grouped. Unchanged lines inside a block are shown in
+  both parts with `MiniDiffOverContext` and `MiniDiffOverContextBuf`.
+  Buffer/reference lines are paired one-to-one for word diff; unpaired
+  reference lines are highlighted with `MiniDiffOverDelete` and unpaired
+  buffer lines with `MiniDiffOverAdd`.
+
   Change with unequal number of buffer/reference lines is shown with reference
   part as virtual lines highlighted with `MiniDiffOverChange` group.
   Corresponding buffer lines are treated as context for the change and are
@@ -257,6 +267,11 @@ Defaults ~
       -- Signs used for hunks with 'sign' view
       signs = { add = '▒', change = '▒', delete = '▒' },
 
+      -- How "change" hunks are shown in overlay. Possible values are 'line'
+      -- (reference line above its buffer counterpart) and 'hunk' (whole
+      -- reference part above whole buffer part, as in `git diff`).
+      overlay_style = 'line',
+
       -- Priority of used visualization extmarks
       priority = 199,
     },
@@ -326,6 +341,12 @@ Note: with "sign" style it is better to have |'signcolumn'| always shown.
 `view.signs` is a table with one or two character strings used as signs for
 corresponding ("add", "change", "delete") hunks.
 Default: all hunks use "▒" character resulting in a contiguous colored lines.
+
+`view.overlay_style` is a string defining how "change" hunks are shown in
+overlay. Can be one of "line" (each reference line is shown directly above
+its buffer counterpart) or "hunk" (reference parts of all contiguous hunks
+are shown as a single block above their buffer parts, as in `git diff`).
+Default: "line".
 
 `view.priority` is a number with priority used for visualization and
 overlay |extmarks|.

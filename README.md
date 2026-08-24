@@ -87,6 +87,8 @@ It shows more diff details inside text area:
 
   This usually is the case when `config.options.linematch` is enabled.
 
+  Set `config.view.overlay_style` to `'hunk'` to instead show reference parts of all contiguous hunks as a single block above their buffer parts (as in `git diff`). Hunks separated by at most two blank lines are also grouped, with unchanged lines inside a block shown as context in both parts. Buffer/reference lines are paired one-to-one for word diff; unpaired reference lines are highlighted as deleted and unpaired buffer lines as added. This is usually easier to follow for changes spanning several lines.
+
 ### Mappings
 
 This module provides mappings for common actions with diffs, like:
@@ -233,6 +235,11 @@ Stable branch:
 
     -- Signs used for hunks with 'sign' view
     signs = { add = '▒', change = '▒', delete = '▒' },
+
+    -- How "change" hunks are shown in overlay. Possible values are 'line'
+    -- (reference line above its buffer counterpart) and 'hunk' (whole
+    -- reference part above whole buffer part, as in `git diff`).
+    overlay_style = 'line',
 
     -- Priority of used visualization extmarks
     priority = 199,
